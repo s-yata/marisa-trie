@@ -27,7 +27,7 @@ jobs:
         fetch-depth: 0
 
     - name: Formatting Check
-      uses: jidicula/clang-format-action@654a770daa28443dd111d133e4083e21c1075674 # v4.18.0
+      uses: jidicula/clang-format-action@66d8cc15d747754041095258163a80414bbf54ba # v4.19.0
       with:
         clang-format-version: '20'
         exclude-regex: '/bindings/'

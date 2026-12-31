@@ -81,13 +81,14 @@ bool Tail::match(Agent &agent, std::size_t offset) const {
 
   State &state = agent.state();
   if (end_flags_.empty()) {
-    const char *const ptr = &buf_[offset] - state.query_pos();
+    const char *ptr = &buf_[offset];
     do {
-      if (ptr[state.query_pos()] != agent.query()[state.query_pos()]) {
+      if (*ptr != agent.query()[state.query_pos()]) {
         return false;
       }
+      ++ptr;
       state.set_query_pos(state.query_pos() + 1);
-      if (ptr[state.query_pos()] == '\0') {
+      if (*ptr == '\0') {
         return true;
       }
     } while (state.query_pos() < agent.query().length());
@@ -111,18 +112,18 @@ bool Tail::prefix_match(Agent &agent, std::size_t offset) const {
 
   State &state = agent.state();
   if (end_flags_.empty()) {
-    const char *ptr = &buf_[offset] - state.query_pos();
+    const char *ptr = &buf_[offset];
     do {
-      if (ptr[state.query_pos()] != agent.query()[state.query_pos()]) {
+      if (*ptr != agent.query()[state.query_pos()]) {
         return false;
       }
-      state.key_buf().push_back(ptr[state.query_pos()]);
+      state.key_buf().push_back(*ptr);
+      ++ptr;
       state.set_query_pos(state.query_pos() + 1);
-      if (ptr[state.query_pos()] == '\0') {
+      if (*ptr == '\0') {
         return true;
       }
     } while (state.query_pos() < agent.query().length());
-    ptr += state.query_pos();
     do {
       state.key_buf().push_back(*ptr);
     } while (*++ptr != '\0');

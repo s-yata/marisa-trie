@@ -99,8 +99,8 @@ class LoudsTrie {
   void cache(std::size_t parent, std::size_t child, float weight, char label);
   void fill_cache();
 
-  void map_(Mapper &mapper);
-  void read_(Reader &reader);
+  void map_(Mapper &mapper, std::size_t depth);
+  void read_(Reader &reader, std::size_t depth);
   void write_(Writer &writer) const;
 
   inline bool find_child(Agent &agent) const;

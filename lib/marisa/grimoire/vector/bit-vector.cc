@@ -11,6 +11,10 @@
 namespace marisa::grimoire::vector {
 namespace {
 
+inline std::size_t ceil_div_512(uint32_t x) {
+  return (x / 512) + (((x % 512) != 0) ? 1 : 0);
+}
+
 #if defined(__cpp_lib_bitops) && __cpp_lib_bitops >= 201907L
 
 inline std::size_t countr_zero(uint64_t x) {
@@ -515,9 +519,9 @@ std::size_t BitVector::select0(std::size_t i) const {
     return select0s_[select_id];
   }
   std::size_t begin = select0s_[select_id] / 512;
-  std::size_t end = (select0s_[select_id + 1] + 511) / 512;
+  std::size_t end = ceil_div_512(select0s_[select_id + 1]);
   if (begin + 10 >= end) {
-    while (i >= ((begin + 1) * 512) - ranks_[begin + 1].abs()) {
+    while (i >= (uint64_t{begin + 1} * 512) - ranks_[begin + 1].abs()) {
       ++begin;
     }
   } else {
@@ -577,7 +581,7 @@ std::size_t BitVector::select1(std::size_t i) const {
     return select1s_[select_id];
   }
   std::size_t begin = select1s_[select_id] / 512;
-  std::size_t end = (select1s_[select_id + 1] + 511) / 512;
+  std::size_t end = ceil_div_512(select1s_[select_id + 1]);
   if (begin + 10 >= end) {
     while (i >= ranks_[begin + 1].abs()) {
       ++begin;
@@ -684,9 +688,9 @@ std::size_t BitVector::select0(std::size_t i) const {
     return select0s_[select_id];
   }
   std::size_t begin = select0s_[select_id] / 512;
-  std::size_t end = (select0s_[select_id + 1] + 511) / 512;
+  std::size_t end = ceil_div_512(select0s_[select_id + 1]);
   if (begin + 10 >= end) {
-    while (i >= ((begin + 1) * 512) - ranks_[begin + 1].abs()) {
+    while (i >= (uint64_t{begin + 1} * 512) - ranks_[begin + 1].abs()) {
       ++begin;
     }
   } else {
@@ -746,7 +750,7 @@ std::size_t BitVector::select1(std::size_t i) const {
     return select1s_[select_id];
   }
   std::size_t begin = select1s_[select_id] / 512;
-  std::size_t end = (select1s_[select_id + 1] + 511) / 512;
+  std::size_t end = ceil_div_512(select1s_[select_id + 1]);
   if (begin + 10 >= end) {
     while (i >= ranks_[begin + 1].abs()) {
       ++begin;
@@ -811,6 +815,11 @@ void BitVector::build_index(const BitVector &bv, bool enables_select0,
   const std::size_t num_units = bv.units_.size();
   for (std::size_t unit_id = 0; unit_id < num_units; ++unit_id) {
     const std::size_t bit_id = unit_id * MARISA_WORD_SIZE;
+    // On 32-bit platforms, units_ is padded to a 64-bit boundary, so the last
+    // unit may lie completely past num_bits.
+    if (bit_id >= num_bits) {
+      break;
+    }
 
     if ((bit_id % 64) == 0) {
       const std::size_t rank_id = bit_id / 512;

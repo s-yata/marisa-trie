@@ -30,7 +30,7 @@ void LoudsTrie::map(Mapper &mapper) {
   Header().map(mapper);
 
   LoudsTrie temp;
-  temp.map_(mapper);
+  temp.map_(mapper, 1);
   temp.mapper_.swap(mapper);
   swap(temp);
 }
@@ -39,7 +39,7 @@ void LoudsTrie::read(Reader &reader) {
   Header().read(reader);
 
   LoudsTrie temp;
-  temp.read_(reader);
+  temp.read_(reader, 1);
   swap(temp);
 }
 
@@ -528,7 +528,7 @@ void LoudsTrie::fill_cache() {
   }
 }
 
-void LoudsTrie::map_(Mapper &mapper) {
+void LoudsTrie::map_(Mapper &mapper, std::size_t depth) {
   louds_.map(mapper);
   terminal_flags_.map(mapper);
   link_flags_.map(mapper);
@@ -536,8 +536,9 @@ void LoudsTrie::map_(Mapper &mapper) {
   extras_.map(mapper);
   tail_.map(mapper);
   if ((link_flags_.num_1s() != 0) && tail_.empty()) {
+    MARISA_THROW_IF(depth >= MARISA_MAX_NUM_TRIES, std::runtime_error);
     next_trie_.reset(new LoudsTrie);
-    next_trie_->map_(mapper);
+    next_trie_->map_(mapper, depth + 1);
   }
   cache_.map(mapper);
   cache_mask_ = cache_.size() - 1;
@@ -553,7 +554,7 @@ void LoudsTrie::map_(Mapper &mapper) {
   }
 }
 
-void LoudsTrie::read_(Reader &reader) {
+void LoudsTrie::read_(Reader &reader, std::size_t depth) {
   louds_.read(reader);
   terminal_flags_.read(reader);
   link_flags_.read(reader);
@@ -561,8 +562,9 @@ void LoudsTrie::read_(Reader &reader) {
   extras_.read(reader);
   tail_.read(reader);
   if ((link_flags_.num_1s() != 0) && tail_.empty()) {
+    MARISA_THROW_IF(depth >= MARISA_MAX_NUM_TRIES, std::runtime_error);
     next_trie_.reset(new LoudsTrie);
-    next_trie_->read_(reader);
+    next_trie_->read_(reader, depth + 1);
   }
   cache_.read(reader);
   cache_mask_ = cache_.size() - 1;

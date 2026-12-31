@@ -196,7 +196,7 @@ class Vector {
     return sizeof(T) * size_;
   }
   std::size_t io_size() const {
-    return sizeof(uint64_t) + ((total_size() + 7) & ~0x07U);
+    return sizeof(uint64_t) + ((total_size() + 7) & ~std::size_t{0x07});
   }
 
   void clear() noexcept {

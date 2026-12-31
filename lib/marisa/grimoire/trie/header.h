@@ -36,19 +36,19 @@ class Header {
     return HEADER_SIZE;
   }
 
- private:
-  static const char *get_header() {
-    static const char buf[HEADER_SIZE] = "We love Marisa.";
-    return buf;
-  }
-
-  static bool test_header(const char *ptr) {
+  static bool test_header(const char *ptr) noexcept {
     for (std::size_t i = 0; i < HEADER_SIZE; ++i) {
       if (ptr[i] != get_header()[i]) {
         return false;
       }
     }
     return true;
+  }
+
+ private:
+  static const char *get_header() noexcept {
+    static const char buf[HEADER_SIZE] = "We love Marisa.";
+    return buf;
   }
 };
 

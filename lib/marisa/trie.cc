@@ -46,6 +46,15 @@ void Trie::map(const void *ptr, std::size_t size) {
   trie_.swap(temp);
 }
 
+bool Trie::validate(const void *ptr, std::size_t size) noexcept {
+  return grimoire::LoudsTrie::validate(ptr, size, false, 0);
+}
+
+bool Trie::validate(const void *ptr, std::size_t size,
+                    std::size_t max_key_length) noexcept {
+  return grimoire::LoudsTrie::validate(ptr, size, true, max_key_length);
+}
+
 void Trie::load(const char *filename) {
   MARISA_THROW_IF(filename == nullptr, std::invalid_argument);
 

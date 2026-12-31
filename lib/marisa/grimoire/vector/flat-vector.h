@@ -44,9 +44,11 @@ class FlatVector {
   uint32_t operator[](std::size_t i) const {
     assert(i < size_);
 
-    const std::size_t pos = i * value_size_;
-    const std::size_t unit_id = pos / MARISA_WORD_SIZE;
-    const std::size_t unit_offset = pos % MARISA_WORD_SIZE;
+    const uint64_t pos = static_cast<uint64_t>(i) * value_size_;
+    const std::size_t unit_id =
+        static_cast<std::size_t>(pos / MARISA_WORD_SIZE);
+    const std::size_t unit_offset =
+        static_cast<std::size_t>(pos % MARISA_WORD_SIZE);
 
     if ((unit_offset + value_size_) <= MARISA_WORD_SIZE) {
       return static_cast<uint32_t>(units_[unit_id] >> unit_offset) & mask_;
@@ -144,12 +146,16 @@ class FlatVector {
     {
       uint32_t temp_mask;
       mapper.map(&temp_mask);
+      const uint32_t expected_mask =
+          (value_size_ == 0) ? 0 : (UINT32_MAX >> (32 - value_size_));
+      MARISA_THROW_IF(temp_mask != expected_mask, std::runtime_error);
       mask_ = temp_mask;
     }
     {
       uint64_t temp_size;
       mapper.map(&temp_size);
       MARISA_THROW_IF(temp_size > SIZE_MAX, std::runtime_error);
+      check_size(temp_size);
       size_ = static_cast<std::size_t>(temp_size);
     }
   }
@@ -165,14 +171,32 @@ class FlatVector {
     {
       uint32_t temp_mask;
       reader.read(&temp_mask);
+      const uint32_t expected_mask =
+          (value_size_ == 0) ? 0 : (UINT32_MAX >> (32 - value_size_));
+      MARISA_THROW_IF(temp_mask != expected_mask, std::runtime_error);
       mask_ = temp_mask;
     }
     {
       uint64_t temp_size;
       reader.read(&temp_size);
       MARISA_THROW_IF(temp_size > SIZE_MAX, std::runtime_error);
+      check_size(temp_size);
       size_ = static_cast<std::size_t>(temp_size);
     }
+  }
+
+  void check_size(uint64_t size) const {
+    if (size == 0) {
+      return;
+    }
+    if (value_size_ == 0) {
+      MARISA_THROW_IF(units_.empty(), std::runtime_error);
+      return;
+    }
+    MARISA_THROW_IF(size > (UINT64_MAX / value_size_), std::runtime_error);
+    MARISA_THROW_IF(
+        (((size * value_size_) - 1) / MARISA_WORD_SIZE) >= units_.size(),
+        std::runtime_error);
   }
 
   void write_(Writer &writer) const {
@@ -186,9 +210,11 @@ class FlatVector {
     assert(i < size_);
     assert(value <= mask_);
 
-    const std::size_t pos = i * value_size_;
-    const std::size_t unit_id = pos / MARISA_WORD_SIZE;
-    const std::size_t unit_offset = pos % MARISA_WORD_SIZE;
+    const uint64_t pos = static_cast<uint64_t>(i) * value_size_;
+    const std::size_t unit_id =
+        static_cast<std::size_t>(pos / MARISA_WORD_SIZE);
+    const std::size_t unit_offset =
+        static_cast<std::size_t>(pos % MARISA_WORD_SIZE);
 
     units_[unit_id] &= ~(static_cast<Unit>(mask_) << unit_offset);
     units_[unit_id] |= static_cast<Unit>(value & mask_) << unit_offset;

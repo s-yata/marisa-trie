@@ -1,5 +1,6 @@
 #include <marisa.h>
 
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -467,12 +468,106 @@ void TestTrie() {
   TestTrie(MARISA_BINARY_TAIL);
 }
 
+void AppendBytes(std::vector<char> *buf, const void *data, std::size_t size) {
+  const auto *ptr = static_cast<const char *>(data);
+  buf->insert(buf->end(), ptr, ptr + size);
+}
+
+template <typename T>
+void AppendPod(std::vector<char> *buf, T value) {
+  AppendBytes(buf, &value, sizeof(value));
+}
+
+void AppendEmptyBitVector(std::vector<char> *buf, std::uint32_t size = 0,
+                          std::uint32_t num_1s = 0) {
+  AppendPod<std::uint64_t>(buf, 0);  // units_
+  AppendPod<std::uint32_t>(buf, size);
+  AppendPod<std::uint32_t>(buf, num_1s);
+  AppendPod<std::uint64_t>(buf, 0);  // ranks_
+  AppendPod<std::uint64_t>(buf, 0);  // select0s_
+  AppendPod<std::uint64_t>(buf, 0);  // select1s_
+}
+
+std::vector<std::uint64_t> MakeNestedTrieBuffer(std::size_t num_levels) {
+  std::vector<char> raw;
+  const char header[16] = "We love Marisa.";
+  AppendBytes(&raw, header, sizeof(header));
+
+  for (std::size_t i = 0; i < num_levels; ++i) {
+    const bool has_next = (i + 1) < num_levels;
+    AppendEmptyBitVector(&raw);  // louds_
+    AppendEmptyBitVector(&raw);  // terminal_flags_
+    AppendEmptyBitVector(&raw, has_next ? 1 : 0,
+                         has_next ? 1 : 0);  // link_flags_
+    AppendPod<std::uint64_t>(&raw, 0);       // bases_
+    // extras_ (empty FlatVector)
+    AppendPod<std::uint64_t>(&raw, 0);
+    AppendPod<std::uint32_t>(&raw, 0);
+    AppendPod<std::uint32_t>(&raw, 0);
+    AppendPod<std::uint64_t>(&raw, 0);
+    // tail_ (empty Tail)
+    AppendPod<std::uint64_t>(&raw, 0);
+    AppendEmptyBitVector(&raw);
+  }
+
+  for (std::size_t i = 0; i < num_levels; ++i) {
+    // cache_ (1 entry = 12 bytes + 4 bytes padding)
+    AppendPod<std::uint64_t>(&raw, 12);
+    AppendPod<std::uint32_t>(&raw, UINT32_MAX);
+    AppendPod<std::uint32_t>(&raw, UINT32_MAX);
+    AppendPod<std::uint32_t>(&raw, 0);
+    AppendPod<std::uint32_t>(&raw, 0);
+    AppendPod<std::uint32_t>(&raw, 0);  // num_l1_nodes_
+    const std::uint32_t flags =
+        static_cast<std::uint32_t>((i + 1) & MARISA_NUM_TRIES_MASK) |
+        MARISA_TEXT_TAIL | MARISA_WEIGHT_ORDER;
+    AppendPod<std::uint32_t>(&raw, flags);
+  }
+
+  ASSERT((raw.size() % sizeof(std::uint64_t)) == 0);
+  std::vector<std::uint64_t> aligned(raw.size() / sizeof(std::uint64_t));
+  std::memcpy(aligned.data(), raw.data(), raw.size());
+  return aligned;
+}
+
+void TestMaxNumTries() {
+  TEST_START();
+
+  {
+    const auto buf = MakeNestedTrieBuffer(MARISA_MAX_NUM_TRIES);
+    const std::size_t byte_size = buf.size() * sizeof(std::uint64_t);
+    marisa::Trie trie;
+    trie.map(buf.data(), byte_size);
+    ASSERT(trie.num_tries() == MARISA_MAX_NUM_TRIES);
+
+    std::string raw(reinterpret_cast<const char *>(buf.data()), byte_size);
+    std::istringstream stream(raw, std::ios::binary);
+    trie.clear();
+    stream >> trie;
+    ASSERT(trie.num_tries() == MARISA_MAX_NUM_TRIES);
+  }
+
+  {
+    const auto buf = MakeNestedTrieBuffer(MARISA_MAX_NUM_TRIES + 1);
+    const std::size_t byte_size = buf.size() * sizeof(std::uint64_t);
+    marisa::Trie trie;
+    EXCEPT(trie.map(buf.data(), byte_size), std::runtime_error);
+
+    std::string raw(reinterpret_cast<const char *>(buf.data()), byte_size);
+    std::istringstream stream(raw, std::ios::binary);
+    EXCEPT(stream >> trie, std::runtime_error);
+  }
+
+  TEST_END();
+}
+
 }  // namespace
 
 int main() try {
   TestEmptyTrie();
   TestTinyTrie();
   TestTrie();
+  TestMaxNumTries();
 
   return 0;
 } catch (const std::exception &ex) {

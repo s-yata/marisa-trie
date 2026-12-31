@@ -27,6 +27,9 @@ class LoudsTrie {
   void read(Reader &reader);
   void write(Writer &writer) const;
 
+  static bool validate(const void *ptr, std::size_t size, bool check_key_length,
+                       std::size_t max_key_length) noexcept;
+
   bool lookup(Agent &agent) const;
   void reverse_lookup(Agent &agent) const;
   bool common_prefix_search(Agent &agent) const;
@@ -99,8 +102,8 @@ class LoudsTrie {
   void cache(std::size_t parent, std::size_t child, float weight, char label);
   void fill_cache();
 
-  void map_(Mapper &mapper);
-  void read_(Reader &reader);
+  void map_(Mapper &mapper, std::size_t depth);
+  void read_(Reader &reader, std::size_t depth);
   void write_(Writer &writer) const;
 
   inline bool find_child(Agent &agent) const;

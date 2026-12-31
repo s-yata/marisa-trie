@@ -1,17 +1,697 @@
 #include "marisa/grimoire/trie/louds-trie.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <cstdint>
+#include <cstring>
 #include <functional>
 #include <queue>
 #include <stdexcept>
+#include <type_traits>
 
 #include "marisa/grimoire/algorithm/sort.h"
 #include "marisa/grimoire/trie/header.h"
 #include "marisa/grimoire/trie/range.h"
 #include "marisa/grimoire/trie/state.h"
+#include "marisa/grimoire/vector/pop-count.h"
+#include "marisa/grimoire/vector/rank-index.h"
 
 namespace marisa::grimoire::trie {
+namespace {
+
+using Unit = BitVector::Unit;
+using vector::RankIndex;
+
+constexpr std::size_t RequiredAlignment = 8;
+constexpr std::size_t MaxNodeDegree = 256;
+constexpr std::size_t MaxExtraValueSize = 24;
+constexpr std::size_t MinRootCacheSize = 256;
+
+template <typename T>
+T load_at(const char *data, std::size_t index) noexcept {
+  static_assert(std::is_trivially_copyable_v<T>);
+  T value;
+  std::memcpy(&value, data + (index * sizeof(T)), sizeof(T));
+  return value;
+}
+
+std::size_t ceil_div_512(std::size_t x) noexcept {
+  return (x / 512) + (((x % 512) != 0) ? 1 : 0);
+}
+
+std::size_t rank_rel(const RankIndex &rank, std::size_t sub) noexcept {
+  switch (sub) {
+    case 1:
+      return rank.rel1();
+    case 2:
+      return rank.rel2();
+    case 3:
+      return rank.rel3();
+    case 4:
+      return rank.rel4();
+    case 5:
+      return rank.rel5();
+    case 6:
+      return rank.rel6();
+    case 7:
+      return rank.rel7();
+    default:
+      return 0;
+  }
+}
+
+std::size_t select_bit_in_unit(Unit unit, std::size_t k) noexcept {
+  for (std::size_t bit = 0; bit < MARISA_WORD_SIZE; ++bit) {
+    if ((unit & (Unit{1} << bit)) != 0) {
+      if (k == 0) {
+        return bit;
+      }
+      --k;
+    }
+  }
+  return MARISA_WORD_SIZE;
+}
+
+class BufferCursor {
+ public:
+  BufferCursor(const char *ptr, std::size_t size) noexcept
+      : ptr_(ptr), remaining_(size) {}
+
+  bool read_bytes(std::size_t count, const char *&out) noexcept {
+    if (count > remaining_) {
+      return false;
+    }
+    out = ptr_;
+    ptr_ += count;
+    remaining_ -= count;
+    return true;
+  }
+
+  template <typename T>
+  bool read_pod(T &out) noexcept {
+    if (sizeof(T) > remaining_) {
+      return false;
+    }
+    std::memcpy(&out, ptr_, sizeof(T));
+    ptr_ += sizeof(T);
+    remaining_ -= sizeof(T);
+    return true;
+  }
+
+  template <typename T>
+  bool read_vector(const char *&out_data, std::size_t &out_count) noexcept {
+    uint64_t total_size = 0;
+    if (!read_pod(total_size)) {
+      return false;
+    }
+    if ((total_size > SIZE_MAX) || ((total_size % sizeof(T)) != 0)) {
+      return false;
+    }
+    const auto byte_size = static_cast<std::size_t>(total_size);
+    const std::size_t pad = (8 - (byte_size % 8)) % 8;
+    if ((byte_size > remaining_) || (pad > (remaining_ - byte_size))) {
+      return false;
+    }
+    out_data = ptr_;
+    out_count = byte_size / sizeof(T);
+    ptr_ += byte_size + pad;
+    remaining_ -= byte_size + pad;
+    return true;
+  }
+
+ private:
+  const char *ptr_;
+  std::size_t remaining_;
+};
+
+struct BitVectorView {
+  const char *units = nullptr;
+  const char *ranks = nullptr;
+  const char *select1s = nullptr;
+  std::size_t size = 0;
+  std::size_t num_1s = 0;
+
+  [[nodiscard]] bool get(std::size_t i) const noexcept {
+    const Unit unit = load_at<Unit>(units, i / MARISA_WORD_SIZE);
+    return (unit & (Unit{1} << (i % MARISA_WORD_SIZE))) != 0;
+  }
+
+  [[nodiscard]] std::size_t rank1(std::size_t i) const noexcept {
+    const RankIndex rank = load_at<RankIndex>(ranks, i / 512);
+    std::size_t offset = rank.abs() + rank_rel(rank, (i / 64) % 8);
+#if MARISA_WORD_SIZE == 32
+    if (((i / 32) & 1U) == 1U) {
+      offset += vector::popcount(load_at<Unit>(units, (i / 32) - 1));
+    }
+#endif
+    const Unit mask = (Unit{1} << (i % MARISA_WORD_SIZE)) - 1;
+    offset +=
+        vector::popcount(load_at<Unit>(units, i / MARISA_WORD_SIZE) & mask);
+    return offset;
+  }
+
+  [[nodiscard]] std::size_t select1(std::size_t i) const noexcept {
+    const std::size_t select_id = i / 512;
+    if ((i % 512) == 0) {
+      return load_at<uint32_t>(select1s, select_id);
+    }
+    std::size_t begin = load_at<uint32_t>(select1s, select_id) / 512;
+    std::size_t end = ceil_div_512(load_at<uint32_t>(select1s, select_id + 1));
+    while ((begin + 1) < end) {
+      const std::size_t middle = (begin + end) / 2;
+      if (i < load_at<RankIndex>(ranks, middle).abs()) {
+        end = middle;
+      } else {
+        begin = middle;
+      }
+    }
+    const RankIndex rank = load_at<RankIndex>(ranks, begin);
+    i -= rank.abs();
+
+    std::size_t sub = 0;
+    for (std::size_t next_sub = 1; next_sub < 8; ++next_sub) {
+      if (i < rank_rel(rank, next_sub)) {
+        break;
+      }
+      sub = next_sub;
+    }
+    i -= rank_rel(rank, sub);
+
+#if MARISA_WORD_SIZE == 64
+    const std::size_t unit_id = (begin * 8) + sub;
+    return (unit_id * 64) +
+           select_bit_in_unit(load_at<Unit>(units, unit_id), i);
+#else
+    const std::size_t unit_id = (begin * 16) + (sub * 2);
+    const Unit lo = load_at<Unit>(units, unit_id);
+    const std::size_t lo_ones = vector::popcount(lo);
+    if (i < lo_ones) {
+      return (unit_id * 32) + select_bit_in_unit(lo, i);
+    }
+    const Unit hi = load_at<Unit>(units, unit_id + 1);
+    return ((unit_id + 1) * 32) + select_bit_in_unit(hi, i - lo_ones);
+#endif
+  }
+};
+
+struct FlatVectorView {
+  const char *units = nullptr;
+  std::size_t value_size = 0;
+  uint32_t mask = 0;
+  std::size_t size = 0;
+
+  [[nodiscard]] uint32_t get(std::size_t i) const noexcept {
+    const uint64_t pos = static_cast<uint64_t>(i) * value_size;
+    const auto unit_id = static_cast<std::size_t>(pos / MARISA_WORD_SIZE);
+    const auto unit_offset = static_cast<std::size_t>(pos % MARISA_WORD_SIZE);
+    const Unit lo = load_at<Unit>(units, unit_id);
+    if ((unit_offset + value_size) <= MARISA_WORD_SIZE) {
+      return static_cast<uint32_t>(lo >> unit_offset) & mask;
+    }
+    const Unit hi = load_at<Unit>(units, unit_id + 1);
+    return static_cast<uint32_t>((lo >> unit_offset) |
+                                 (hi << (MARISA_WORD_SIZE - unit_offset))) &
+           mask;
+  }
+};
+
+struct TailView {
+  const char *buf = nullptr;
+  std::size_t size = 0;
+  TailMode mode = MARISA_TEXT_TAIL;
+  std::size_t max_len = 0;
+
+  [[nodiscard]] bool empty() const noexcept {
+    return size == 0;
+  }
+};
+
+struct LevelView {
+  BitVectorView louds;
+  BitVectorView link_flags;
+  const char *bases = nullptr;
+  FlatVectorView extras;
+  TailView tail;
+  std::size_t num_nodes = 0;
+  std::size_t root_degree = 0;
+  std::size_t max_depth = 0;
+};
+
+bool validate_bit_vector(BufferCursor &cursor, bool has_ranks, bool has_select0,
+                         bool has_select1, BitVectorView &out) noexcept {
+  std::size_t num_units = 0;
+  if (!cursor.read_vector<Unit>(out.units, num_units)) {
+    return false;
+  }
+  uint32_t size = 0;
+  uint32_t num_1s = 0;
+  if (!cursor.read_pod(size) || !cursor.read_pod(num_1s)) {
+    return false;
+  }
+  if (num_1s > size) {
+    return false;
+  }
+  const uint64_t expected_units_bytes =
+      (size == 0) ? 0 : ((((uint64_t{size} - 1) / 64) + 1) * 8);
+  if ((static_cast<uint64_t>(num_units) * sizeof(Unit)) !=
+      expected_units_bytes) {
+    return false;
+  }
+
+  const char *select0s = nullptr;
+  std::size_t ranks_count = 0;
+  std::size_t select0s_count = 0;
+  std::size_t select1s_count = 0;
+  if (!cursor.read_vector<RankIndex>(out.ranks, ranks_count) ||
+      !cursor.read_vector<uint32_t>(select0s, select0s_count) ||
+      !cursor.read_vector<uint32_t>(out.select1s, select1s_count)) {
+    return false;
+  }
+
+  const std::size_t num_blocks = ceil_div_512(size);
+  if (ranks_count != (has_ranks ? (num_blocks + 1) : 0)) {
+    return false;
+  }
+  const std::size_t num_0s = size - num_1s;
+  const std::size_t expected_select0s =
+      has_select0 ? (ceil_div_512(num_0s) + 1) : 0;
+  if (select0s_count != expected_select0s) {
+    return false;
+  }
+  const std::size_t expected_select1s =
+      has_select1 ? (ceil_div_512(num_1s) + 1) : 0;
+  if (select1s_count != expected_select1s) {
+    return false;
+  }
+
+  const std::size_t active_units =
+      (size == 0) ? 0 : (((size - 1) / MARISA_WORD_SIZE) + 1);
+  for (std::size_t unit_id = active_units; unit_id < num_units; ++unit_id) {
+    if (load_at<Unit>(out.units, unit_id) != 0) {
+      return false;
+    }
+  }
+  if ((size % MARISA_WORD_SIZE) != 0) {
+    const Unit valid_mask = (Unit{1} << (size % MARISA_WORD_SIZE)) - 1;
+    if ((load_at<Unit>(out.units, active_units - 1) & ~valid_mask) != 0) {
+      return false;
+    }
+  }
+
+  std::size_t seen_0s = 0;
+  std::size_t seen_1s = 0;
+  std::size_t select0_idx = 0;
+  std::size_t select1_idx = 0;
+  RankIndex cur_rank;
+  for (std::size_t unit_id = 0; unit_id < active_units; ++unit_id) {
+    const std::size_t bit_id = unit_id * MARISA_WORD_SIZE;
+    if (has_ranks && ((bit_id % 64) == 0)) {
+      const std::size_t sub = (bit_id / 64) % 8;
+      if (sub == 0) {
+        cur_rank = load_at<RankIndex>(out.ranks, bit_id / 512);
+        if (cur_rank.abs() != seen_1s) {
+          return false;
+        }
+      } else if (rank_rel(cur_rank, sub) != (seen_1s - cur_rank.abs())) {
+        return false;
+      }
+    }
+
+    const Unit unit = load_at<Unit>(out.units, unit_id);
+    const std::size_t unit_num_1s = vector::popcount(unit);
+
+    if (has_select0) {
+      const std::size_t bits_in_unit =
+          std::min<std::size_t>(size - bit_id, MARISA_WORD_SIZE);
+      const std::size_t unit_num_0s = bits_in_unit - unit_num_1s;
+      const std::size_t zero_bit_id = (512 - (seen_0s % 512)) % 512;
+      if (unit_num_0s > zero_bit_id) {
+        if ((select0_idx + 1) >= select0s_count) {
+          return false;
+        }
+        const std::size_t expected_pos =
+            bit_id + select_bit_in_unit(~unit, zero_bit_id);
+        if (load_at<uint32_t>(select0s, select0_idx) != expected_pos) {
+          return false;
+        }
+        ++select0_idx;
+      }
+      seen_0s += unit_num_0s;
+    }
+
+    if (has_select1) {
+      const std::size_t one_bit_id = (512 - (seen_1s % 512)) % 512;
+      if (unit_num_1s > one_bit_id) {
+        if ((select1_idx + 1) >= select1s_count) {
+          return false;
+        }
+        const std::size_t expected_pos =
+            bit_id + select_bit_in_unit(unit, one_bit_id);
+        if (load_at<uint32_t>(out.select1s, select1_idx) != expected_pos) {
+          return false;
+        }
+        ++select1_idx;
+      }
+    }
+
+    seen_1s += unit_num_1s;
+  }
+
+  if (seen_1s != num_1s) {
+    return false;
+  }
+  if (has_ranks) {
+    if ((size % 512) != 0) {
+      const std::size_t last_sub = ((size - 1) / 64) % 8;
+      const std::size_t expected_rel = seen_1s - cur_rank.abs();
+      for (std::size_t sub = last_sub + 1; sub < 8; ++sub) {
+        if (rank_rel(cur_rank, sub) != expected_rel) {
+          return false;
+        }
+      }
+    }
+    if (load_at<RankIndex>(out.ranks, num_blocks).abs() != seen_1s) {
+      return false;
+    }
+  }
+  if (has_select0) {
+    if (((select0_idx + 1) != select0s_count) ||
+        (load_at<uint32_t>(select0s, select0_idx) != size)) {
+      return false;
+    }
+  }
+  if (has_select1) {
+    if (((select1_idx + 1) != select1s_count) ||
+        (load_at<uint32_t>(out.select1s, select1_idx) != size)) {
+      return false;
+    }
+  }
+
+  out.size = size;
+  out.num_1s = num_1s;
+  return true;
+}
+
+bool validate_extras(BufferCursor &cursor, FlatVectorView &out) noexcept {
+  std::size_t num_units = 0;
+  if (!cursor.read_vector<FlatVector::Unit>(out.units, num_units)) {
+    return false;
+  }
+  uint32_t value_size = 0;
+  uint32_t mask = 0;
+  uint64_t size = 0;
+  if (!cursor.read_pod(value_size) || !cursor.read_pod(mask) ||
+      !cursor.read_pod(size)) {
+    return false;
+  }
+  // get_link() multiplies extras_[i] by 256 in uint32_t, so values are at most
+  // 24 bits wide.
+  if (value_size > MaxExtraValueSize) {
+    return false;
+  }
+  const uint32_t expected_mask =
+      (value_size == 0) ? 0 : (UINT32_MAX >> (32 - value_size));
+  if ((mask != expected_mask) || (size > SIZE_MAX)) {
+    return false;
+  }
+
+  uint64_t expected_units_bytes = 0;
+  if (size > 0) {
+    if (value_size == 0) {
+      expected_units_bytes = 8;
+    } else {
+      if (size > (UINT64_MAX / value_size)) {
+        return false;
+      }
+      const uint64_t total_bits = size * value_size;
+      expected_units_bytes = (((total_bits - 1) / 64) + 1) * 8;
+    }
+  }
+  if ((static_cast<uint64_t>(num_units) * sizeof(FlatVector::Unit)) !=
+      expected_units_bytes) {
+    return false;
+  }
+
+  out.value_size = value_size;
+  out.mask = mask;
+  out.size = static_cast<std::size_t>(size);
+  return true;
+}
+
+bool validate_tail(BufferCursor &cursor, bool compute_max_len,
+                   TailView &out) noexcept {
+  if (!cursor.read_vector<char>(out.buf, out.size)) {
+    return false;
+  }
+  if (out.size > UINT32_MAX) {
+    return false;
+  }
+  BitVectorView end_flags;
+  if (!validate_bit_vector(cursor, false, false, false, end_flags)) {
+    return false;
+  }
+  if (out.size == 0) {
+    if (end_flags.size != 0) {
+      return false;
+    }
+    out.mode = MARISA_TEXT_TAIL;
+    out.max_len = 0;
+    return true;
+  }
+  if (end_flags.size == 0) {
+    if (out.buf[out.size - 1] != '\0') {
+      return false;
+    }
+    out.mode = MARISA_TEXT_TAIL;
+    if (compute_max_len) {
+      std::size_t run = 0;
+      for (std::size_t i = 0; i < out.size; ++i) {
+        if (out.buf[i] == '\0') {
+          out.max_len = std::max(out.max_len, run);
+          run = 0;
+        } else {
+          ++run;
+        }
+      }
+    }
+    return true;
+  }
+  if ((end_flags.size != out.size) || !end_flags.get(out.size - 1)) {
+    return false;
+  }
+  out.mode = MARISA_BINARY_TAIL;
+  if (compute_max_len) {
+    std::size_t run = 0;
+    const std::size_t active_units = ((out.size - 1) / MARISA_WORD_SIZE) + 1;
+    for (std::size_t unit_id = 0; unit_id < active_units; ++unit_id) {
+      const Unit unit = load_at<Unit>(end_flags.units, unit_id);
+      const std::size_t base_pos = unit_id * MARISA_WORD_SIZE;
+      const std::size_t bits =
+          std::min<std::size_t>(MARISA_WORD_SIZE, out.size - base_pos);
+      for (std::size_t bit = 0; bit < bits; ++bit) {
+        ++run;
+        if ((unit & (Unit{1} << bit)) != 0) {
+          out.max_len = std::max(out.max_len, run);
+          run = 0;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool validate_louds_shape(const BitVectorView &louds, bool is_root,
+                          std::size_t &num_nodes, std::size_t &root_degree,
+                          std::size_t &max_depth) noexcept {
+  if ((louds.size < 4) || ((louds.size % 2) != 0)) {
+    return false;
+  }
+  num_nodes = (louds.size / 2) - 1;
+  if (!is_root && (num_nodes < 2)) {
+    return false;
+  }
+  if (louds.num_1s != num_nodes) {
+    return false;
+  }
+  const std::size_t last_pos = 2 * num_nodes;
+  if (!louds.get(0) || louds.get(1) || louds.get(last_pos) ||
+      louds.get(last_pos + 1)) {
+    return false;
+  }
+
+  std::size_t ones = 1;
+  std::size_t zeros = 1;
+  std::size_t node = 0;
+  std::size_t degree = 0;
+  std::size_t cur_level_remaining = 1;
+  std::size_t next_level_count = 0;
+  root_degree = 0;
+  max_depth = 0;
+
+  const std::size_t active_units = (last_pos / MARISA_WORD_SIZE) + 1;
+  for (std::size_t unit_id = 0; unit_id < active_units; ++unit_id) {
+    const Unit unit = load_at<Unit>(louds.units, unit_id);
+    const std::size_t base_pos = unit_id * MARISA_WORD_SIZE;
+    const std::size_t start_bit = (unit_id == 0) ? 2 : 0;
+    const std::size_t end_bit =
+        std::min<std::size_t>(MARISA_WORD_SIZE, (last_pos - base_pos) + 1);
+    for (std::size_t bit = start_bit; bit < end_bit; ++bit) {
+      if ((unit & (Unit{1} << bit)) != 0) {
+        ++ones;
+        ++degree;
+        if (degree > MaxNodeDegree) {
+          return false;
+        }
+      } else {
+        ++zeros;
+        if (((base_pos + bit) < last_pos) && (ones < zeros)) {
+          return false;
+        }
+        if (node == 0) {
+          root_degree = degree;
+        }
+        next_level_count += degree;
+        degree = 0;
+        ++node;
+        --cur_level_remaining;
+        if ((cur_level_remaining == 0) && (next_level_count > 0)) {
+          ++max_depth;
+          cur_level_remaining = next_level_count;
+          next_level_count = 0;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool validate_links(const LevelView &level,
+                    const LevelView *next_level) noexcept {
+  if (level.link_flags.num_1s == 0) {
+    return true;
+  }
+  std::size_t link_id = 0;
+  const std::size_t active_units =
+      ((level.num_nodes - 1) / MARISA_WORD_SIZE) + 1;
+  for (std::size_t unit_id = 0; unit_id < active_units; ++unit_id) {
+    const Unit unit = load_at<Unit>(level.link_flags.units, unit_id);
+    if (unit == 0) {
+      continue;
+    }
+    const std::size_t base_node = unit_id * MARISA_WORD_SIZE;
+    const std::size_t bits =
+        std::min<std::size_t>(MARISA_WORD_SIZE, level.num_nodes - base_node);
+    for (std::size_t bit = 0; bit < bits; ++bit) {
+      if ((unit & (Unit{1} << bit)) == 0) {
+        continue;
+      }
+      const std::size_t node_id = base_node + bit;
+      const auto base = static_cast<uint8_t>(level.bases[node_id]);
+      const uint32_t link = uint32_t{base} | (level.extras.get(link_id) * 256U);
+      ++link_id;
+      if (next_level != nullptr) {
+        if ((link == 0) || (link >= next_level->num_nodes)) {
+          return false;
+        }
+      } else {
+        if (link >= level.tail.size) {
+          return false;
+        }
+        if ((level.tail.mode == MARISA_TEXT_TAIL) &&
+            (level.tail.buf[link] == '\0')) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool validate_cache(const char *cache_data, std::size_t cache_count,
+                    const LevelView &level, bool is_root) noexcept {
+  if ((cache_count == 0) || ((cache_count & (cache_count - 1)) != 0)) {
+    return false;
+  }
+  if (is_root && (cache_count < MinRootCacheSize)) {
+    return false;
+  }
+  const std::size_t cache_mask = cache_count - 1;
+  for (std::size_t i = 0; i < cache_count; ++i) {
+    const Cache entry = load_at<Cache>(cache_data, i);
+    const std::size_t parent = entry.parent();
+    const std::size_t child = entry.child();
+    if ((parent == UINT32_MAX) && (child == UINT32_MAX)) {
+      continue;
+    }
+    if ((child >= level.num_nodes) || (parent >= child)) {
+      return false;
+    }
+    if (!is_root && ((child & cache_mask) != i)) {
+      return false;
+    }
+    const std::size_t expected_parent =
+        (child <= level.root_degree) ? 0
+                                     : (level.louds.select1(child) - child - 1);
+    if (parent != expected_parent) {
+      return false;
+    }
+    if (entry.base() != static_cast<uint8_t>(level.bases[child])) {
+      return false;
+    }
+    const bool is_link = level.link_flags.get(child);
+    if (is_root && !is_link &&
+        (((parent ^ (parent << 5) ^ entry.base()) & cache_mask) != i)) {
+      return false;
+    }
+    const std::size_t expected_extra =
+        !is_link ? MARISA_INVALID_EXTRA
+                 : level.extras.get(level.link_flags.rank1(child));
+    if (entry.extra() != expected_extra) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool validate_config_flags(uint32_t flags, std::size_t expected_num_tries,
+                           TailMode expected_tail_mode,
+                           uint32_t &expected_node_order) noexcept {
+  if ((flags & ~static_cast<uint32_t>(MARISA_CONFIG_MASK)) != 0) {
+    return false;
+  }
+  switch (flags & MARISA_CACHE_LEVEL_MASK) {
+    case 0:
+    case MARISA_HUGE_CACHE:
+    case MARISA_LARGE_CACHE:
+    case MARISA_NORMAL_CACHE:
+    case MARISA_SMALL_CACHE:
+    case MARISA_TINY_CACHE:
+      break;
+    default:
+      return false;
+  }
+  if ((flags & MARISA_NUM_TRIES_MASK) != expected_num_tries) {
+    return false;
+  }
+  if ((flags & MARISA_TAIL_MODE_MASK) !=
+      static_cast<uint32_t>(expected_tail_mode)) {
+    return false;
+  }
+  const uint32_t node_order = flags & MARISA_NODE_ORDER_MASK;
+  if ((node_order != MARISA_LABEL_ORDER) &&
+      (node_order != MARISA_WEIGHT_ORDER)) {
+    return false;
+  }
+  if (expected_node_order == 0) {
+    expected_node_order = node_order;
+  } else if (node_order != expected_node_order) {
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
 
 LoudsTrie::LoudsTrie() = default;
 
@@ -30,7 +710,7 @@ void LoudsTrie::map(Mapper &mapper) {
   Header().map(mapper);
 
   LoudsTrie temp;
-  temp.map_(mapper);
+  temp.map_(mapper, 1);
   temp.mapper_.swap(mapper);
   swap(temp);
 }
@@ -39,7 +719,7 @@ void LoudsTrie::read(Reader &reader) {
   Header().read(reader);
 
   LoudsTrie temp;
-  temp.read_(reader);
+  temp.read_(reader, 1);
   swap(temp);
 }
 
@@ -47,6 +727,151 @@ void LoudsTrie::write(Writer &writer) const {
   Header().write(writer);
 
   write_(writer);
+}
+
+bool LoudsTrie::validate(const void *ptr, std::size_t size,
+                         bool check_key_length,
+                         std::size_t max_key_length) noexcept {
+  if (ptr == nullptr) {
+    return false;
+  }
+  if ((reinterpret_cast<std::uintptr_t>(ptr) % RequiredAlignment) != 0) {
+    return false;
+  }
+
+  BufferCursor cursor(static_cast<const char *>(ptr), size);
+  const char *header = nullptr;
+  if (!cursor.read_bytes(Header::HEADER_SIZE, header) ||
+      !Header::test_header(header)) {
+    return false;
+  }
+
+  std::array<LevelView, MARISA_MAX_NUM_TRIES> levels;
+  std::size_t num_levels = 0;
+  for (;;) {
+    if (num_levels >= MARISA_MAX_NUM_TRIES) {
+      return false;
+    }
+    const bool is_root = (num_levels == 0);
+    LevelView &level = levels[num_levels];
+
+    if (!validate_bit_vector(cursor, true, is_root, true, level.louds)) {
+      return false;
+    }
+    BitVectorView terminal_flags;
+    if (!validate_bit_vector(cursor, is_root, false, is_root, terminal_flags)) {
+      return false;
+    }
+    if (!validate_bit_vector(cursor, true, false, false, level.link_flags)) {
+      return false;
+    }
+    std::size_t bases_count = 0;
+    if (!cursor.read_vector<uint8_t>(level.bases, bases_count)) {
+      return false;
+    }
+    if (!validate_extras(cursor, level.extras)) {
+      return false;
+    }
+    if (!validate_tail(cursor, check_key_length, level.tail)) {
+      return false;
+    }
+
+    if (!validate_louds_shape(level.louds, is_root, level.num_nodes,
+                              level.root_degree, level.max_depth)) {
+      return false;
+    }
+    if ((bases_count != level.num_nodes) ||
+        (level.link_flags.size != level.num_nodes) || level.link_flags.get(0) ||
+        (level.extras.size != level.link_flags.num_1s)) {
+      return false;
+    }
+    if (is_root) {
+      if ((terminal_flags.size != (level.num_nodes + 1)) ||
+          terminal_flags.get(level.num_nodes)) {
+        return false;
+      }
+    } else if (terminal_flags.size != 0) {
+      return false;
+    }
+
+    ++num_levels;
+    if (level.link_flags.num_1s == 0) {
+      if (!level.tail.empty()) {
+        return false;
+      }
+      break;
+    }
+    if (!level.tail.empty()) {
+      break;
+    }
+  }
+
+  for (std::size_t i = 0; i < num_levels; ++i) {
+    const LevelView *next_level =
+        ((i + 1) < num_levels) ? &levels[i + 1] : nullptr;
+    if (!validate_links(levels[i], next_level)) {
+      return false;
+    }
+  }
+
+  const TailMode leaf_tail_mode = levels[num_levels - 1].tail.mode;
+  uint32_t expected_node_order = 0;
+  for (std::size_t rev = 0; rev < num_levels; ++rev) {
+    const std::size_t i = num_levels - 1 - rev;
+    const bool is_root = (i == 0);
+    const char *cache_data = nullptr;
+    std::size_t cache_count = 0;
+    if (!cursor.read_vector<Cache>(cache_data, cache_count)) {
+      return false;
+    }
+    if (!validate_cache(cache_data, cache_count, levels[i], is_root)) {
+      return false;
+    }
+    uint32_t num_l1_nodes = 0;
+    uint32_t config_flags = 0;
+    if (!cursor.read_pod(num_l1_nodes) || !cursor.read_pod(config_flags)) {
+      return false;
+    }
+    if (num_l1_nodes != levels[i].root_degree) {
+      return false;
+    }
+    if (!validate_config_flags(config_flags, rev + 1, leaf_tail_mode,
+                               expected_node_order)) {
+      return false;
+    }
+  }
+
+  if (check_key_length) {
+    uint64_t next_max_len = levels[num_levels - 1].tail.max_len;
+    bool overflow = false;
+    for (std::size_t rev = 0; rev < num_levels; ++rev) {
+      const LevelView &level = levels[num_levels - 1 - rev];
+      const uint64_t depth = level.max_depth;
+      const uint64_t max_links =
+          std::min<uint64_t>(depth, level.link_flags.num_1s);
+      const uint64_t plain_edges = depth - max_links;
+      if (max_links > 0) {
+        if (overflow || (next_max_len > (UINT64_MAX / max_links))) {
+          overflow = true;
+          continue;
+        }
+        const uint64_t link_bytes = max_links * next_max_len;
+        if (plain_edges > (UINT64_MAX - link_bytes)) {
+          overflow = true;
+          continue;
+        }
+        next_max_len = link_bytes + plain_edges;
+      } else {
+        overflow = false;
+        next_max_len = plain_edges;
+      }
+    }
+    if (overflow || (next_max_len > max_key_length)) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 bool LoudsTrie::lookup(Agent &agent) const {
@@ -528,7 +1353,7 @@ void LoudsTrie::fill_cache() {
   }
 }
 
-void LoudsTrie::map_(Mapper &mapper) {
+void LoudsTrie::map_(Mapper &mapper, std::size_t depth) {
   louds_.map(mapper);
   terminal_flags_.map(mapper);
   link_flags_.map(mapper);
@@ -536,8 +1361,9 @@ void LoudsTrie::map_(Mapper &mapper) {
   extras_.map(mapper);
   tail_.map(mapper);
   if ((link_flags_.num_1s() != 0) && tail_.empty()) {
+    MARISA_THROW_IF(depth >= MARISA_MAX_NUM_TRIES, std::runtime_error);
     next_trie_.reset(new LoudsTrie);
-    next_trie_->map_(mapper);
+    next_trie_->map_(mapper, depth + 1);
   }
   cache_.map(mapper);
   cache_mask_ = cache_.size() - 1;
@@ -553,7 +1379,7 @@ void LoudsTrie::map_(Mapper &mapper) {
   }
 }
 
-void LoudsTrie::read_(Reader &reader) {
+void LoudsTrie::read_(Reader &reader, std::size_t depth) {
   louds_.read(reader);
   terminal_flags_.read(reader);
   link_flags_.read(reader);
@@ -561,8 +1387,9 @@ void LoudsTrie::read_(Reader &reader) {
   extras_.read(reader);
   tail_.read(reader);
   if ((link_flags_.num_1s() != 0) && tail_.empty()) {
+    MARISA_THROW_IF(depth >= MARISA_MAX_NUM_TRIES, std::runtime_error);
     next_trie_.reset(new LoudsTrie);
-    next_trie_->read_(reader);
+    next_trie_->read_(reader, depth + 1);
   }
   cache_.read(reader);
   cache_mask_ = cache_.size() - 1;

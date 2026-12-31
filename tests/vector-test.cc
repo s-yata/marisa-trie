@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <exception>
 #include <random>
@@ -195,6 +196,15 @@ void TestVector() {
   ASSERT(vec.fixed());
   EXCEPT(vec.fix(), std::logic_error);
 
+  {
+    marisa::grimoire::Vector<char> bytes;
+    for (std::size_t i = 0; i <= 16; ++i) {
+      const std::size_t padded = (i + 7) & ~std::size_t{0x07};
+      ASSERT(bytes.io_size() == sizeof(std::uint64_t) + padded);
+      bytes.push_back('a');
+    }
+  }
+
   TEST_END();
 }
 
@@ -301,6 +311,51 @@ void TestFlatVector() {
     ASSERT(vec[i] == values[i]);
   }
 
+  // Reject invalid value_size, non-canonical mask, and out-of-bounds size in
+  // both map() and read().
+  const auto expect_invalid_flat_vector = [](bool has_unit,
+                                             std::uint32_t value_size,
+                                             std::uint32_t mask,
+                                             std::uint64_t size) {
+    std::vector<std::uint64_t> words;
+    words.push_back(has_unit ? 8 : 0);
+    if (has_unit) {
+      words.push_back(0);
+    }
+    std::uint64_t header = 0;
+    char *const header_bytes = reinterpret_cast<char *>(&header);
+    std::memcpy(header_bytes, &value_size, sizeof(value_size));
+    std::memcpy(header_bytes + sizeof(value_size), &mask, sizeof(mask));
+    words.push_back(header);
+    words.push_back(size);
+
+    const std::size_t byte_size = words.size() * sizeof(std::uint64_t);
+    {
+      marisa::grimoire::Mapper mapper;
+      mapper.open(words.data(), byte_size);
+      marisa::grimoire::FlatVector mapped;
+      EXCEPT(mapped.map(mapper), std::runtime_error);
+    }
+    {
+      std::string raw(reinterpret_cast<const char *>(words.data()), byte_size);
+      std::istringstream stream(raw, std::ios::binary);
+      marisa::grimoire::Reader reader;
+      reader.open(stream);
+      marisa::grimoire::FlatVector loaded;
+      EXCEPT(loaded.read(reader), std::runtime_error);
+    }
+  };
+
+  expect_invalid_flat_vector(true, 33, UINT32_MAX, 1);
+  expect_invalid_flat_vector(true, 0, 1, 1);
+  expect_invalid_flat_vector(true, 8, 0x1FF, 1);
+  expect_invalid_flat_vector(true, 8, 0x7F, 1);
+  expect_invalid_flat_vector(false, 0, 0, 1);
+  expect_invalid_flat_vector(false, 1, 1, 1);
+  expect_invalid_flat_vector(true, 8, 0xFF, 9);
+  expect_invalid_flat_vector(true, 8, 0xFF, UINT64_MAX);
+  expect_invalid_flat_vector(true, 2, 0x3, (UINT64_MAX / 2) + 1);
+
   TEST_END();
 }
 
@@ -394,6 +449,52 @@ void TestBitVector() {
   for (int i = 0; i < 100; ++i) {
     TestBitVector(static_cast<std::size_t>(random_engine()) % 4096);
   }
+
+  // Verify build() does not index trailing 32-bit padding words when
+  // 1 <= (size % 64) <= 32.
+  const auto check_select0_count = [](std::size_t num_zeros,
+                                      std::size_t num_ones) {
+    marisa::grimoire::BitVector bv;
+    for (std::size_t i = 0; i < num_zeros; ++i) {
+      bv.push_back(false);
+    }
+    for (std::size_t i = 0; i < num_ones; ++i) {
+      bv.push_back(true);
+    }
+    bv.build(true, true);
+
+    std::stringstream stream;
+    {
+      marisa::grimoire::Writer writer;
+      writer.open(stream);
+      bv.write(writer);
+    }
+
+    marisa::grimoire::Reader reader;
+    reader.open(stream);
+    marisa::grimoire::Vector<marisa::grimoire::BitVector::Unit> units;
+    units.read(reader);
+    std::uint32_t size = 0;
+    std::uint32_t ones = 0;
+    reader.read(&size);
+    reader.read(&ones);
+    marisa::grimoire::Vector<marisa::grimoire::vector::RankIndex> ranks;
+    ranks.read(reader);
+    marisa::grimoire::Vector<std::uint32_t> select0s;
+    select0s.read(reader);
+
+    const std::size_t expected_select0s =
+        (num_zeros == 0) ? 1 : (((num_zeros - 1) / 512) + 2);
+    ASSERT(select0s.size() == expected_select0s);
+    ASSERT(select0s.back() == num_zeros + num_ones);
+  };
+
+  check_select0_count(0, 1);
+  check_select0_count(0, 32);
+  check_select0_count(481, 32);
+  check_select0_count(512, 1);
+  check_select0_count(512, 32);
+  check_select0_count(1, 512);
 
   TEST_END();
 }

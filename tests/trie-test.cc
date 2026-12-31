@@ -346,6 +346,60 @@ void TestTextTail() {
     ASSERT(std::strcmp(ptr, entries[i].ptr()) == 0);
   }
 
+  // Exercise match() and prefix_match() when query_pos exceeds offset
+  // (including offset == 0) so pointer arithmetic cannot step before the start
+  // of buf_.
+  {
+    marisa::grimoire::trie::Tail match_tail;
+    marisa::grimoire::Vector<marisa::grimoire::trie::Entry> match_entries;
+    marisa::grimoire::Vector<std::uint32_t> match_offsets;
+    marisa::grimoire::trie::Entry match_entry;
+    match_entry.set_str("xyz", 3);
+    match_entries.push_back(match_entry);
+    match_tail.build(match_entries, &match_offsets, MARISA_TEXT_TAIL);
+    ASSERT(match_offsets[0] == 0);
+
+    marisa::Agent agent;
+    agent.init_state();
+
+    agent.set_query("0123456789xyz");
+    agent.state().lookup_init();
+    agent.state().set_query_pos(10);
+    ASSERT(match_tail.match(agent, 0));
+    ASSERT(agent.state().query_pos() == 13);
+
+    agent.set_query("0123456789xy");
+    agent.state().lookup_init();
+    agent.state().set_query_pos(10);
+    ASSERT(!match_tail.match(agent, 0));
+
+    agent.set_query("0123456789xaz");
+    agent.state().lookup_init();
+    agent.state().set_query_pos(10);
+    ASSERT(!match_tail.match(agent, 0));
+
+    agent.set_query("0123456789xy");
+    agent.state().predictive_search_init();
+    agent.state().set_query_pos(10);
+    ASSERT(match_tail.prefix_match(agent, 0));
+    ASSERT(agent.state().query_pos() == 12);
+    ASSERT(agent.state().key_buf().size() == 3);
+    ASSERT(std::memcmp(agent.state().key_buf().data(), "xyz", 3) == 0);
+
+    agent.set_query("0123456789xyz");
+    agent.state().predictive_search_init();
+    agent.state().set_query_pos(10);
+    ASSERT(match_tail.prefix_match(agent, 0));
+    ASSERT(agent.state().query_pos() == 13);
+    ASSERT(agent.state().key_buf().size() == 3);
+    ASSERT(std::memcmp(agent.state().key_buf().data(), "xyz", 3) == 0);
+
+    agent.set_query("0123456789xaz");
+    agent.state().predictive_search_init();
+    agent.state().set_query_pos(10);
+    ASSERT(!match_tail.prefix_match(agent, 0));
+  }
+
   TEST_END();
 }
 
